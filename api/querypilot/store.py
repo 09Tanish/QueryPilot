@@ -121,3 +121,10 @@ class Store:
         from .sample import seed
 
         seed(self.demo)
+
+
+class Review(Base):
+    __tablename__ = "reviews"
+    id: Mapped[str] = mapped_column(primary_key=True, default=uid)
+    binding: Mapped[str]
+    expires: Mapped[int] = mapped_column(index=True)

@@ -221,9 +221,7 @@ def plan_nodes(result, dialect):
     return nodes
 
 
-def execute(conn, tree, dialect, tables, action):
-    if dialect == "sqlite":
-        guard_sqlite(conn, tables)
+def statement(tree, dialect, action):
     query = tree.copy()
     limit = query.args.get("limit")
     if limit and (not limit.expression.is_int or int(limit.expression.name) < 0):
@@ -231,8 +229,6 @@ def execute(conn, tree, dialect, tables, action):
     if not limit or int(limit.expression.name) > ROW_LIMIT:
         query = query.limit(ROW_LIMIT + 1)
     sql = render(query, dialect)
-    start = perf_counter()
-    result = dict(columns=[], rows=[], plan=[], truncated=False)
     if action in ("plan", "profile"):
         if action == "profile" and dialect != "postgres":
             raise Problem("EXPLAIN ANALYZE is available only for PostgreSQL.")
@@ -243,10 +239,19 @@ def execute(conn, tree, dialect, tables, action):
         }[dialect]
         if action == "profile":
             prefix = "EXPLAIN (ANALYZE, FORMAT JSON) "
+        return prefix + sql
+    return sql
+
+
+def execute(conn, tree, dialect, tables, action):
+    if dialect == "sqlite":
+        guard_sqlite(conn, tables)
+    sql = statement(tree, dialect, action)
+    start = perf_counter()
+    result = dict(columns=[], rows=[], plan=[], truncated=False)
+    if action in ("plan", "profile"):
         result["plan"] = plan_nodes(
-            conn.exec_driver_sql(
-                prefix + sql, execution_options={"no_parameters": True}
-            ),
+            conn.exec_driver_sql(sql, execution_options={"no_parameters": True}),
             dialect,
         )
     else:

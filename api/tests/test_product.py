@@ -75,6 +75,13 @@ def test_workspace_isolation(client):
     )
 
 
+def reviewed(c, base, sql, action="run"):
+    payload = {"action": action, "sql": sql}
+    r = c.post(base + "/review", json=payload)
+    assert r.is_success, r.text
+    return {**payload, "approved": True, "review_id": r.json()["review_id"]}
+
+
 def test_schema_and_comparison(client):
     c, base = client
     details = c.get(base + "/schema").json()
@@ -87,13 +94,11 @@ def test_schema_and_comparison(client):
     info = c.post(base + "/query", json={"action": "analyze", "sql": STARTER}).json()
     assert info["candidate"] and info["indexes"]
     for sql in [STARTER, info["candidate"]]:
-        result = c.post(
-            base + "/query", json={"action": "run", "sql": sql, "approved": True}
-        ).json()
+        result = c.post(base + "/query", json=reviewed(c, base, sql)).json()
         assert result["rows"] == details["starter"]["result"]["rows"]
-        assert c.post(
-            base + "/query", json={"action": "plan", "sql": sql, "approved": True}
-        ).json()["plan"]
+        assert c.post(base + "/query", json=reviewed(c, base, sql, "plan")).json()[
+            "plan"
+        ]
         c.post(
             base + "/save", json={"name": "top", "sql": sql, "notes": info["advice"][0]}
         )
@@ -144,7 +149,7 @@ def test_typo_and_limits(client):
     assert res["line"] == 1 and res["suggestion"] == "SELECT name FROM customers"
     bounded = c.post(
         base + "/query",
-        json={"action": "run", "approved": True, "sql": "SELECT * FROM orders"},
+        json=reviewed(c, base, "SELECT * FROM orders"),
     ).json()
     assert len(bounded["rows"]) == 200 and bounded["truncated"]
 
@@ -166,7 +171,7 @@ def test_local(client, prompt):
     assert c.get(base + "/activity").json()["events"][0]["action"] == "generate"
     res = c.post(
         base + "/query",
-        json={"action": "run", "approved": True, "sql": output.json()["sql"]},
+        json=reviewed(c, base, output.json()["sql"]),
     )
     assert res.json()["rows"]
 
@@ -262,3 +267,51 @@ def test_live(dialect):
             assert conn.exec_driver_sql("SELECT @@max_execution_time").scalar() == 5000
         with pytest.raises(Problem):
             validate("SELECT * FROM items FOR UPDATE", dialect, tables)
+
+
+def test_exact_review_and_privacy(client, app, monkeypatch):
+    from sqlalchemy import select
+
+    from querypilot.store import Event
+
+    c, base = client
+    sql = "SELECT 'private_marker' AS label"
+    body = reviewed(c, base, sql)
+    for changes in [
+        {"sql": "SELECT 9"},
+        {"action": "plan"},
+        {"review_id": ""},
+        {"approved": False},
+    ]:
+        assert c.post(base + "/query", json={**body, **changes}).status_code == 422
+    assert c.post(base + "/query", json=body).is_success
+    assert c.post(base + "/query", json=body).status_code == 422
+    assert "private_marker" not in c.get(base + "/activity").text
+    with app.state.store.session() as db:
+        assert all(e.sql is None for e in db.scalars(select(Event)))
+    stale = reviewed(c, base, sql)
+    monkeypatch.setattr("querypilot.reviews.now", lambda: 9999999999)
+    assert c.post(base + "/query", json=stale).status_code == 422
+
+
+def test_duplicate_dispatch(client):
+    from concurrent.futures import ThreadPoolExecutor
+
+    c, base = client
+    body = reviewed(c, base, "SELECT 1")
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(
+            pool.map(lambda _: c.post(base + "/query", json=body).status_code, range(2))
+        ) == [200, 422]
+
+
+def test_effective_limit_and_session(app):
+    with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
+        base = sign(c, "register")
+        res = c.post(
+            base + "/review", json={"action": "run", "sql": "SELECT * FROM orders"}
+        )
+        assert "LIMIT 201" in res.json()["effective"]
+        body = reviewed(c, base, "SELECT 1")
+        sign(c, "login")
+        assert c.post(base + "/query", json=body).status_code == 422

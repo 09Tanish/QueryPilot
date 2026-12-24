@@ -11,12 +11,12 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from . import access
+from . import access, reviews
 from .generation import generate
 from .intelligence import Problem, analyze, validate
 from .sample import STARTER
 from .store import Event, Login, Revision, Source, Store, Target, Workspace, uid
-from .targets import connect, execute, schema
+from .targets import connect, execute, schema, statement
 
 
 class Auth(BaseModel):
@@ -39,6 +39,7 @@ class Query(BaseModel):
     sql: str = Field(default="", max_length=8000)
     prompt: str = Field(default="", max_length=1500)
     approved: StrictBool = False
+    review_id: str = Field(default="", max_length=64)
     remote: StrictBool = False
 
 
@@ -247,9 +248,48 @@ def create_app():
         starter = None if item.source else dict(sql=STARTER, result=fixture)
         return dict(tables=result, starter=starter)
 
+    @app.post(path + "/review")
+    def review(
+        data: Query,
+        request: Request,
+        item=Depends(endpoint),
+        db=Depends(session),
+        user=Depends(logged),
+    ):
+        limits.check("read:" + user.id, 90)
+        try:
+            if data.action not in ("run", "profile", "plan"):
+                raise Problem("Choose an execution operation.")
+            url, dialect = resolve(db, user, item)
+            with connect(url, store.production) as conn:
+                tables = schema(conn)
+                effective = statement(
+                    validate(data.sql, dialect, tables), dialect, data.action
+                )
+            key = reviews.binding(
+                request.cookies[access.COOKIE],
+                user,
+                item,
+                url,
+                data.action,
+                data.sql,
+                effective,
+                tables,
+            )
+            row = reviews.issue(db, key)
+            audit(db, user, item, "review")
+            return {"review_id": row.id, "effective": effective, "expires": row.expires}
+        except Problem:
+            audit(db, user, item, "review", "error")
+            raise
+
     @app.post(path + "/query")
     def query(
-        data: Query, item=Depends(endpoint), db=Depends(session), user=Depends(logged)
+        data: Query,
+        request: Request,
+        item=Depends(endpoint),
+        db=Depends(session),
+        user=Depends(logged),
     ):
         limits.check("read:" + user.id, 90)
         action = data.action
@@ -272,6 +312,18 @@ def create_app():
                     if action == "analyze":
                         result = analyze(tree, dialect, tables)
                     else:
+                        effective = statement(tree, dialect, action)
+                        key = reviews.binding(
+                            request.cookies[access.COOKIE],
+                            user,
+                            item,
+                            url,
+                            action,
+                            data.sql,
+                            effective,
+                            tables,
+                        )
+                        reviews.consume(db, data.review_id, key)
                         result = execute(conn, tree, dialect, tables, action)
             if action == "generate":
                 result = generate(
@@ -286,7 +338,7 @@ def create_app():
             user,
             item,
             action,
-            sql=data.sql if executed else None,
+            sql=None,
             result=result if executed else None,
         )
         return result
@@ -318,7 +370,7 @@ def create_app():
                 dict(
                     id=e.id,
                     action=e.action,
-                    sql=e.sql,
+                    sql=None,
                     at=e.at,
                     duration=e.duration,
                     rows=e.rows,
