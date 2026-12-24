@@ -315,3 +315,25 @@ def test_effective_limit_and_session(app):
         body = reviewed(c, base, "SELECT 1")
         sign(c, "login")
         assert c.post(base + "/query", json=body).status_code == 422
+
+
+def test_saved_sql_encryption_and_statement_groups(app, client):
+    from sqlalchemy import select
+
+    from querypilot.store import Revision
+
+    c, base = client
+    sql = "SELECT 'private_marker'"
+    c.post(base + "/save", json={"name": "result", "sql": sql, "notes": "private_note"})
+    with app.state.store.session() as db:
+        row = db.scalar(select(Revision))
+        assert "private" not in row.sql + row.notes
+    for _ in range(2):
+        assert c.post(base + "/query", json=reviewed(c, base, sql)).is_success
+    data = c.get(base + "/activity").json()
+    assert (
+        data["saved"][0]["sql"] == sql and data["saved"][0]["notes"] == "private_note"
+    )
+    marks = [e["fingerprint"] for e in data["events"] if e["action"] == "run"]
+    assert marks[0] and marks[0] == marks[1]
+    assert "private_marker" not in str(data["events"])

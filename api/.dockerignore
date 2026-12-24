@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!querypilot/
+!querypilot/*.py

@@ -1,3 +1,4 @@
+import hmac
 import os
 import time
 from pathlib import Path
@@ -82,7 +83,26 @@ class Event(Base):
     rows: Mapped[int | None]
 
 
+class StatementId(Base):
+    __tablename__ = "statement_ids"
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id"), primary_key=True)
+    fingerprint: Mapped[str]
+
+
 class Store:
+    def fingerprint(self, target, sql):
+        return hmac.digest(
+            self.analytics_key, (target + "|" + sql).encode(), "sha256"
+        ).hex()[:20]
+
+    def seal(self, text):
+        return "qp:v1:" + self.cipher.encrypt(text.encode()).decode()
+
+    def unseal(self, value):
+        if value.startswith("qp:v1:"):
+            return self.cipher.decrypt(value[6:].encode()).decode()
+        return value  # Legacy plaintext versions remain readable.
+
     def __init__(self):
         mode = os.getenv("QP_MODE", "local")
         if mode not in ("local", "production"):
@@ -114,6 +134,11 @@ class Store:
                     f.write(Fernet.generate_key())
             key = path.read_bytes()
         self.cipher = Fernet(key)
+        self.analytics_key = hmac.digest(
+            key.encode() if isinstance(key, str) else key,
+            b"QueryPilot analytics v1",
+            "sha256",
+        )
         self.engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
         self.session = sessionmaker(self.engine, expire_on_commit=False)
         Base.metadata.create_all(self.engine)

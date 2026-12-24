@@ -15,7 +15,17 @@ from . import access, reviews
 from .generation import generate
 from .intelligence import Problem, analyze, validate
 from .sample import STARTER
-from .store import Event, Login, Revision, Source, Store, Target, Workspace, uid
+from .store import (
+    Event,
+    Login,
+    Revision,
+    Source,
+    StatementId,
+    Store,
+    Target,
+    Workspace,
+    uid,
+)
 from .targets import connect, execute, schema, statement
 
 
@@ -135,14 +145,17 @@ def create_app():
         except InvalidToken:
             raise Problem("Connection key unavailable. Contact the operator.") from None
 
-    def audit(db, user, item, action, status="ok", sql=None, result=None):
+    def audit(db, user, item, action, status="ok", fingerprint=None, result=None):
         event = Event(
-            user_id=user.id, target=item.id, action=action, status=status, sql=sql
+            user_id=user.id, target=item.id, action=action, status=status, sql=None
         )
         if result is not None:
             event.duration = result["duration"]
             event.rows = len(result["rows"]) if action == "run" else None
         db.add(event)
+        if fingerprint:
+            db.flush()
+            db.add(StatementId(event_id=event.id, fingerprint=fingerprint))
         db.commit()
 
     @app.get("/health")
@@ -338,7 +351,7 @@ def create_app():
             user,
             item,
             action,
-            sql=None,
+            fingerprint=store.fingerprint(item.id, effective) if executed else None,
             result=result if executed else None,
         )
         return result
@@ -349,7 +362,10 @@ def create_app():
     ):
         limits.check("save:" + user.id, 40)
         row = Revision(
-            target=item.id, name=data.name.strip(), sql=data.sql, notes=data.notes
+            target=item.id,
+            name=data.name.strip(),
+            sql=store.seal(data.sql),
+            notes=store.seal(data.notes),
         )
         db.add(row)
         audit(db, user, item, "save")
@@ -370,16 +386,28 @@ def create_app():
                 dict(
                     id=e.id,
                     action=e.action,
-                    sql=None,
+                    fingerprint=fp,
                     at=e.at,
                     duration=e.duration,
                     rows=e.rows,
                     status=e.status,
                 )
-                for e in recent(Event)
+                for e, fp in db.execute(
+                    select(Event, StatementId.fingerprint)
+                    .outerjoin(StatementId)
+                    .where(Event.target == item.id)
+                    .order_by(Event.id.desc())
+                    .limit(200)
+                )
             ],
             saved=[
-                dict(id=r.id, name=r.name, sql=r.sql, at=r.at, notes=r.notes)
+                dict(
+                    id=r.id,
+                    name=r.name,
+                    sql=store.unseal(r.sql),
+                    at=r.at,
+                    notes=store.unseal(r.notes),
+                )
                 for r in recent(Revision)
             ],
         )
