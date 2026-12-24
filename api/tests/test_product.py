@@ -1,0 +1,264 @@
+import json
+import os
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from querypilot.intelligence import Problem, validate
+from querypilot.main import create_app
+from querypilot.sample import STARTER
+from querypilot.store import Source, Store
+from querypilot.targets import check_url, connect, execute, schema
+
+
+@pytest.fixture
+def app(monkeypatch, tmp_path):
+    monkeypatch.setenv("QP_STATE", str(tmp_path))
+    monkeypatch.setenv("QP_MODE", "local")
+    for var in ["QP_DATABASE_URL", "QP_KEY", "OPENAI_API_KEY"]:
+        monkeypatch.delenv(var, raising=False)
+    return create_app()
+
+
+def sign(c, mode="demo"):
+    res = c.post(
+        "/api/auth",
+        json={
+            "mode": mode,
+            "email": "pilot@example.org",
+            "password": "test-fixture-only",
+        },
+    )
+    assert res.is_success, res.text
+    user = c.get("/api/me").json()
+    w = user["spaces"][0]
+    return "/api/w/" + w["id"] + "/" + w["targets"][0]["id"]
+
+
+@pytest.fixture
+def client(app):
+    with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
+        yield c, sign(c)
+
+
+def test_identity(app):
+    with TestClient(app) as c:
+        assert c.get("/api/me").status_code == 403
+        c.headers["X-QueryPilot"] = "1"
+        assert c.get("/api/me").status_code == 401
+        assert (
+            c.get("/api/me", headers={"Sec-Fetch-Site": "cross-site"}).status_code
+            == 403
+        )
+        a = sign(c, "register")
+        assert "httponly" in str(c.cookies.jar._cookies).lower()
+        c.post("/api/logout", json={})
+        assert c.get(a + "/activity").status_code == 401
+        assert sign(c, "login") == a
+
+
+def test_workspace_isolation(client):
+    c, base = client
+    c.post(base + "/save", json={"name": "A", "sql": "SELECT 1"})
+    wid = c.post("/api/workspaces", json={"name": "Second"}).json()["id"]
+    mixed = "/api/w/" + wid + "/" + base.split("/")[-1]
+    assert c.get(mixed + "/schema").status_code == 404
+    sign(c)
+    for path in ["schema", "activity"]:
+        assert c.get(base + "/" + path).status_code == 404
+    assert (
+        c.post(
+            base + "/query", json={"sql": "SELECT 1", "action": "run", "approved": True}
+        ).status_code
+        == 404
+    )
+
+
+def test_schema_and_comparison(client):
+    c, base = client
+    details = c.get(base + "/schema").json()
+    assert (
+        next(t for t in details["tables"] if t["name"] == "orders")["foreign"][0][
+            "table"
+        ]
+        == "customers"
+    )
+    info = c.post(base + "/query", json={"action": "analyze", "sql": STARTER}).json()
+    assert info["candidate"] and info["indexes"]
+    for sql in [STARTER, info["candidate"]]:
+        result = c.post(
+            base + "/query", json={"action": "run", "sql": sql, "approved": True}
+        ).json()
+        assert result["rows"] == details["starter"]["result"]["rows"]
+        assert c.post(
+            base + "/query", json={"action": "plan", "sql": sql, "approved": True}
+        ).json()["plan"]
+        c.post(
+            base + "/save", json={"name": "top", "sql": sql, "notes": info["advice"][0]}
+        )
+    data = c.get(base + "/activity").json()
+    assert len(data["saved"]) == 2 and data["saved"][0]["sql"] == info["candidate"]
+    assert len([e for e in data["events"] if e["action"] == "run"]) == 2
+    assert "Elena Rossi" not in str(data)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DELETE FROM orders",
+        "SELECT 1; SELECT 2",
+        "SELECT * FROM sqlite_master",
+        "WITH deleted AS (DELETE FROM orders RETURNING id) SELECT * FROM deleted",
+        "PRAGMA table_info(orders)",
+        "SELECT randomblob(1000000)",
+        "SELECT * FROM foo.orders",
+        "SELECT * INTO output FROM orders",
+        "SELECT * FROM customers CROSS JOIN orders",
+        "SELECT * FROM customers FOR UPDATE",
+        "SELECT load_extension('example')",
+        "SELECT * FROM orders WHERE",
+    ],
+)
+def test_read_only(client, sql):
+    c, base = client
+    res = c.post(base + "/query", json={"action": "run", "sql": sql, "approved": True})
+    assert res.status_code == 422, res.text
+    assert c.get(base + "/activity").json()["events"][0]["status"] == "error"
+
+
+@pytest.mark.parametrize("action", ["run", "plan", "profile"])
+def test_approval(client, action):
+    c, base = client
+    assert (
+        c.post(base + "/query", json={"action": action, "sql": STARTER}).status_code
+        == 422
+    )
+
+
+def test_typo_and_limits(client):
+    c, base = client
+    res = c.post(
+        base + "/query", json={"action": "analyze", "sql": "SELECT nme FROM customers"}
+    ).json()["detail"]
+    assert res["line"] == 1 and res["suggestion"] == "SELECT name FROM customers"
+    bounded = c.post(
+        base + "/query",
+        json={"action": "run", "approved": True, "sql": "SELECT * FROM orders"},
+    ).json()
+    assert len(bounded["rows"]) == 200 and bounded["truncated"]
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "monthly revenue",
+        "orders by status",
+        "top 5 customers by revenue",
+        "count products",
+        "show 3 reviews",
+    ],
+)
+def test_local(client, prompt):
+    c, base = client
+    output = c.post(base + "/query", json={"action": "generate", "prompt": prompt})
+    assert output.is_success, output.text
+    assert c.get(base + "/activity").json()["events"][0]["action"] == "generate"
+    res = c.post(
+        base + "/query",
+        json={"action": "run", "approved": True, "sql": output.json()["sql"]},
+    )
+    assert res.json()["rows"]
+
+
+def test_model_contract_and_no_automatic_execution(app, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    reply = {"sql": "SELECT id FROM orders", "explanation": "Show order IDs"}
+
+    def respond(url, **kw):
+        assert "customers" in kw["json"]["input"] and "Rossi" not in kw["json"]["input"]
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": json.dumps(reply)}],
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
+        base = sign(c, "register")
+        body = {"action": "generate", "prompt": "order IDs", "remote": True}
+        assert c.post(base + "/query", json=body).json() == reply
+        reply["sql"] = "DELETE FROM orders"
+        assert c.post(base + "/query", json=body).status_code == 422
+        assert all(
+            e["action"] == "generate"
+            for e in c.get(base + "/activity").json()["events"]
+        )
+
+
+def test_encrypted_connections(app):
+    store = app.state.store
+    with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
+        base = sign(c, "register")
+        url = f"sqlite:///{store.demo}"
+        with store.session() as db:
+            item = Source(
+                owner=c.get("/api/me").json()["id"],
+                name="Private",
+                dialect="sqlite",
+                secret=store.cipher.encrypt(url.encode()).decode(),
+            )
+            db.add(item)
+            db.commit()
+            assert str(store.demo) not in item.secret
+        assert "secret" not in c.get("/api/me").text
+        prefix = base.rsplit("/", 1)[0]
+        tid = c.post(prefix + "/attach/" + item.id, json={}).json()["id"]
+        assert c.get(prefix + "/" + tid + "/schema").json()["starter"] is None
+        other = sign(c).rsplit("/", 1)[0]
+        assert c.post(other + "/attach/" + item.id, json={}).status_code == 404
+
+
+def test_production_guardrails(monkeypatch, tmp_path):
+    monkeypatch.setenv("QP_MODE", "production")
+    monkeypatch.setenv("QP_STATE", str(tmp_path))
+    monkeypatch.delenv("QP_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        Store()
+    for url in [
+        "mysql+pymysql://localhost/sales",
+        "postgresql+psycopg://localhost/sales",
+    ]:
+        with pytest.raises(ValueError):
+            check_url(url, True)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+def test_live(dialect):
+    url = os.getenv("QP_TEST_" + dialect.upper())
+    if not url:
+        pytest.skip("Set the integration DSN for this driver")
+    with connect(url) as conn:
+        tables = schema(conn)
+        sql = "WITH ranked AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items) SELECT id FROM ranked WHERE rn <= 2 ORDER BY id"
+        tree = validate(sql, dialect, tables)
+        assert execute(conn, tree, dialect, tables, "run")["rows"] == [[1], [2]]
+        assert execute(conn, tree, dialect, tables, "plan")["plan"]
+        if dialect == "postgres":
+            assert conn.exec_driver_sql("SHOW transaction_read_only").scalar() == "on"
+            assert (
+                execute(conn, tree, dialect, tables, "profile")["plan"][0]["ms"]
+                is not None
+            )
+        else:
+            assert conn.exec_driver_sql("SELECT @@max_execution_time").scalar() == 5000
+        with pytest.raises(Problem):
+            validate("SELECT * FROM items FOR UPDATE", dialect, tables)
