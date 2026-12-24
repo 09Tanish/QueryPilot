@@ -23,6 +23,7 @@ from .store import (
     StatementId,
     Store,
     Target,
+    Verification,
     Workspace,
     uid,
 )
@@ -40,6 +41,9 @@ class Name(BaseModel):
 
 
 class Save(Name):
+    question: str = Field(default="", max_length=1500)
+    verify: StrictBool = False
+    schema_version: str = Field(default="", max_length=64)
     sql: str = Field(min_length=1, max_length=8000)
     notes: str = Field(default="", max_length=4000)
 
@@ -428,6 +432,17 @@ def create_app():
         data: Save, item=Depends(endpoint), db=Depends(session), user=Depends(logged)
     ):
         limits.check("save:" + user.id, 40)
+        if data.verify:
+            if not data.question.strip():
+                raise Problem("Enter the business question you have checked.")
+            url, dialect = resolve(db, user, item)
+            with connect(url, store.production) as conn:
+                tables = schema(conn)
+            if data.schema_version != catalog.version(tables):
+                raise Problem(
+                    "Schema changed. Refresh the schema and check the answer again."
+                )
+            validate(data.sql, dialect, tables)
         row = Revision(
             target=item.id,
             name=data.name.strip(),
@@ -435,11 +450,21 @@ def create_app():
             notes=store.seal(data.notes),
         )
         db.add(row)
-        audit(db, user, item, "save")
+        if data.verify:
+            db.flush()
+            db.add(
+                Verification(
+                    revision_id=row.id,
+                    owner=user.id,
+                    question=store.seal(data.question.strip()),
+                    schema_version=data.schema_version,
+                )
+            )
+        audit(db, user, item, "verify" if data.verify else "save")
         return dict(id=row.id)
 
     @app.get(path + "/activity")
-    def activity(item=Depends(endpoint), db=Depends(session)):
+    def activity(item=Depends(endpoint), db=Depends(session), user=Depends(logged)):
         def recent(cls):
             return db.scalars(
                 select(cls)
@@ -448,6 +473,25 @@ def create_app():
                 .limit(200)
             )
 
+        versions = list(recent(Revision))
+        verified = {
+            v.revision_id: v
+            for v in db.scalars(
+                select(Verification).where(
+                    Verification.owner == user.id,
+                    Verification.revision_id.in_([r.id for r in versions]),
+                )
+            )
+        }
+        version = None
+        if verified:
+            limits.check("read:" + user.id, 90)
+            try:
+                url, _ = resolve(db, user, item)
+                with connect(url, store.production) as conn:
+                    version = catalog.version(schema(conn))
+            except (Problem, HTTPException):
+                pass
         return dict(
             events=[
                 dict(
@@ -474,8 +518,20 @@ def create_app():
                     sql=store.unseal(r.sql),
                     at=r.at,
                     notes=store.unseal(r.notes),
+                    question=store.unseal(verified[r.id].question)
+                    if r.id in verified
+                    else None,
+                    verification=(
+                        "unchecked"
+                        if version is None
+                        else "verified"
+                        if verified[r.id].schema_version == version
+                        else "stale"
+                    )
+                    if r.id in verified
+                    else None,
                 )
-                for r in recent(Revision)
+                for r in versions
             ],
         )
 

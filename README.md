@@ -2,6 +2,10 @@
 
 QueryPilot is a Next.js and FastAPI SQL workspace. Read [the research and implementation plan](docs/implementation.md) for the product decisions, source links, acceptance criteria and proposed architecture. The current API uses /api/w/{workspace}/{target} and is earlier than the planned v1 contract.
 
+## Phase 3 · AI and SQL intelligence
+
+[Try the new question patterns, SQL diagnostics and owner verification](docs/ai-sql-intelligence.md). Pilot AI now asks for clarification on ambiguous metrics, checks direct joins for duplicated totals and offers editable drafts for aggregates, rankings, subqueries and related tables. Saved questions are marked stale when the schema changes.
+
 ## Phase 2 · Database intelligence
 
 [Connection testing, revocation, schema changes and model input preview](docs/database-intelligence.md) are available in the local workspace. Open the database selector for connection actions, use the relationship icon to search the catalog, or click the table count in Pilot AI to inspect a selection locally.
@@ -37,7 +41,7 @@ Open http://127.0.0.1:3000. For development, use `npm run dev` in place of the l
 
 1. The initial Top customers result is a labeled fixture from the sample store, computed at API startup. Choose Run query to inspect the SQL and approve one run. No generated or saved statement runs automatically.
 2. Choose Optimize query, Compare queries, then Review comparison. Inspect the four statements before approving both plans and both reads. Each operation has a separate one-use review, so failures can leave a partial comparison. A single run cannot establish a speedup.
-3. Try “Monthly revenue” in Pilot AI. Local templates cover sample questions and simple table previews or counts. A generated draft opens in a new tab. Check its meaning before execution.
+3. Try “Monthly revenue” in Pilot AI. Select an order or payment definition and submit the clarified question. Open the generated draft in a new tab. Check its meaning before execution.
 4. Save a named query and reopen it from Saved queries. Version groups use the exact name and target. The latest 200 events feed the dashboard. Statement IDs group identical effective SQL within one target. Closing tabs, switching workspaces or reloading can discard unsaved work.
 5. Sign out of the temporary session to register locally before attaching an operator-managed source. Guest sessions cannot be recovered after sign-out.
 
@@ -53,4 +57,4 @@ Open http://127.0.0.1:3000. For development, use `npm run dev` in place of the l
 
 From api with the virtual environment active run `python -m pytest -q` and `ruff check .`. Two execution tests skip without QP_TEST_POSTGRES and QP_TEST_MYSQL. Use disposable test DSNs with an items table containing integer primary keys 1, 2 and 3 in column id. Three catalog tests verify primary keys, foreign keys, unique constraints and indexes. SQLite runs locally. Set QP_CATALOG_POSTGRES and QP_CATALOG_MYSQL only for disposable databases where the tests may create and drop their own temporary fixture tables. For web tests start the API with fresh local state, build the web app, stop any other process on port 3000, then run `npx playwright install chromium`, `npm run check` and `npm test` from web. CHROMIUM_PATH can select a local Chromium executable.
 
-The local verification used temporary PostgreSQL and MySQL servers and a synthetic SQLite store. Pending work includes least-privilege deployment tests, formal migrations, security review, multi-user membership, model evaluation, benchmark repetitions, orchestration checks and cloud release. Keep this preview on a trusted local machine.
+The local verification used temporary PostgreSQL and MySQL servers and a synthetic SQLite store. Pending work includes least-privilege deployment tests, formal migrations, security review, multi-user membership, live model evaluation, benchmark repetitions, orchestration checks and cloud release. Keep this preview on a trusted local machine.

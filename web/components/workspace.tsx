@@ -51,6 +51,7 @@ type Props = {
   logout: () => Promise<void>;
 };
 type Tab = {
+  question?: string;
   name: string;
   sql: string;
   result?: Result;
@@ -112,6 +113,8 @@ function Desk({
   const [busy, wait] = useState(false);
   const [msg, notify] = useState("");
   const [ticket, stage] = useState<Review>();
+  const [question, ask] = useState("");
+  const [verify, mark] = useState(false);
   const [name, rename] = useState("");
   const [failure, fail] = useState("");
   function close() {
@@ -121,8 +124,8 @@ function Desk({
   function patch(v: Partial<Tab>) {
     setTabs((prev) => prev.map((t, i) => (i === idx ? { ...t, ...v } : t)));
   }
-  function open(sql = "", name = "Untitled") {
-    setTabs([...tabs, { name, sql }]);
+  function open(sql = "", name = "Untitled", question = "") {
+    setTabs([...tabs, { name, sql, question }]);
     pick(tabs.length);
     go("SQL editor");
     select("Results");
@@ -146,6 +149,8 @@ function Desk({
   }
   function save() {
     rename(tab.name);
+    ask(tab.question || "");
+    mark(false);
     show("Save query");
   }
   async function load(first = false) {
@@ -244,7 +249,13 @@ function Desk({
     wait(true);
     try {
       if (modal === "Save query") {
-        await api(path + "/save", { sql: tab.sql, name });
+        await api(path + "/save", {
+          sql: tab.sql,
+          name,
+          verify,
+          question: verify ? question : "",
+          schema_version: data.version,
+        });
         patch({ name });
         notify("Version saved");
       } else {
@@ -476,7 +487,7 @@ function Desk({
                     preview_id,
                   })
                 }
-                insert={(sql) => open(sql, "SQL draft")}
+                insert={(sql, question) => open(sql, "SQL draft", question)}
                 compare={compare}
                 sample={!target.source}
               />
@@ -645,10 +656,32 @@ function Desk({
                   onChange={(e) => rename(e.target.value)}
                 />
                 {modal === "Save query" && (
-                  <p>
-                    This saves the full SQL, including literals. Remove
-                    sensitive values first.
-                  </p>
+                  <>
+                    <label className="row gap-2 mt-4">
+                      <input
+                        type="checkbox"
+                        checked={verify}
+                        onChange={(e) => mark(e.target.checked)}
+                      />
+                      I checked this SQL and its answer. Mark this version
+                      verified.
+                    </label>
+                    {verify && (
+                      <input
+                        className="input mt-3 w-full"
+                        aria-label="Business question"
+                        placeholder="What question does this SQL answer?"
+                        value={question}
+                        required
+                        maxLength={1500}
+                        onChange={(e) => ask(e.target.value)}
+                      />
+                    )}
+                    <p>
+                      This saves the full SQL, including literals. Remove
+                      sensitive values first.
+                    </p>
+                  </>
                 )}
                 <button
                   className="primary mt-3"

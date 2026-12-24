@@ -32,7 +32,7 @@ export type Page =
 type Props = {
   page: Page;
   activity: Activity;
-  open: (sql: string, name?: string) => void;
+  open: (sql: string, name?: string, question?: string) => void;
   compare: (v: string) => void;
   refresh: () => void;
   space: Space;
@@ -78,7 +78,9 @@ export function Reports({
     (e.fingerprint || e.action).toLowerCase().includes(filter.toLowerCase()),
   );
   const versions = activity.saved.filter((e) =>
-    (e.name + e.sql).toLowerCase().includes(filter.toLowerCase()),
+    (e.name + e.sql + (e.question || ""))
+      .toLowerCase()
+      .includes(filter.toLowerCase()),
   );
   return (
     <main className="report scroll">
@@ -210,12 +212,28 @@ export function Reports({
                     · {date(v.at)}
                   </small>
                 </div>
+                {v.verification && (
+                  <>
+                    <p
+                      className={
+                        v.verification === "verified" ? "green" : "red"
+                      }
+                    >
+                      {v.verification === "verified"
+                        ? "Owner verified · Current schema"
+                        : v.verification === "stale"
+                          ? "Schema changed · Verify again"
+                          : "Schema unavailable · Verification unchecked"}
+                    </p>
+                    <strong>{v.question}</strong>
+                  </>
+                )}
                 <pre>{v.sql}</pre>
                 {v.notes && <p>{v.notes}</p>}
                 <div className="row gap-2">
                   <button
                     className="secondary"
-                    onClick={() => open(v.sql, v.name)}
+                    onClick={() => open(v.sql, v.name, v.question)}
                   >
                     Open in editor
                   </button>

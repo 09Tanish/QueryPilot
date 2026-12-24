@@ -7,6 +7,8 @@ from sqlglot import ErrorLevel, exp, parse
 from sqlglot.errors import ParseError, SqlglotError
 from sqlglot.optimizer.qualify import qualify
 
+from .semantics import join_warnings
+
 
 class Problem(Exception):
     def __init__(self, message, line=None, column=None, suggestion=None):
@@ -124,26 +126,29 @@ NODES = set(
 )
 
 
-def location(sql, name):
-    m = re.search(r"\b" + re.escape(name) + r"\b", sql, re.IGNORECASE)
-    if m:
-        return (
-            sql.count("\n", 0, m.start()) + 1,
-            m.start() - sql.rfind("\n", 0, m.start()),
-        )
-    return None, None
-
-
-def missing(sql, name, choices, kind):
-    match = difflib.get_close_matches(name, choices, n=1, cutoff=0.62)
-    line, col = location(sql, name)
+def missing(sql, name, choices, kind, tree):
+    # Anchor the diagnostic to a parsed identifier, never a comment or string.
+    nodes = tree.find_all(exp.Table if kind == "table" else exp.Column)
+    token = next(
+        (
+            x.this
+            for x in nodes
+            if x.name.lower() == name.lower() and isinstance(x.this, exp.Identifier)
+        ),
+        None,
+    )
+    offset = token.meta.get("start") if token is not None else None
+    line = col = None
+    if offset is not None:
+        line = sql.count("\n", 0, offset) + 1
+        col = offset - sql.rfind("\n", 0, offset)
+    match = difflib.get_close_matches(name, sorted(choices), n=1, cutoff=0.62)
     suggestion = None
     msg = f"Unknown or ambiguous {kind} ‘{name}’. Check the schema and qualify names with a table alias."
     if match and match[0] != name and re.fullmatch(r"\w+", match[0]):
         msg += f" Did you mean ‘{match[0]}’?"
-        suggestion = re.sub(
-            r"\b" + re.escape(name) + r"\b", match[0], sql, count=1, flags=re.IGNORECASE
-        )
+        if offset is not None and not token.quoted:
+            suggestion = sql[:offset] + match[0] + sql[token.meta["end"] + 1 :]
     raise Problem(msg, line, col, suggestion)
 
 
@@ -157,11 +162,14 @@ def render(tree, dialect, pretty=False):
 
 
 def validate(sql, dialect, tables):
+    tree = None
     try:
         parts = parse(sql, read=dialect)
         if len(parts) != 1 or not isinstance(parts[0], (exp.Select, exp.SetOperation)):
             raise Problem("Only one read-only SELECT or WITH query is allowed.")
         tree = parts[0]
+        if any(not n.expressions for n in tree.find_all(exp.Select)):
+            raise Problem("Choose at least one output column after SELECT.")
         for i, node in enumerate(tree.walk()):
             kind = type(node).__name__
             if i > 750 or node.depth > 55:
@@ -201,7 +209,7 @@ def validate(sql, dialect, tables):
                     "Only tables in the current database schema are supported."
                 )
             if table.name not in names | ctes:
-                missing(sql, table.name, names | ctes, "table")
+                missing(sql, table.name, names | ctes, "table", tree)
         schema = {
             t["name"]: {c["name"]: "UNKNOWN" for c in t["columns"]} for t in tables
         }
@@ -221,12 +229,13 @@ def validate(sql, dialect, tables):
         ) from None
     except (SqlglotError, ValueError, RecursionError, TypeError) as e:
         match = re.search(r"Column '([^']+)'", str(e))
-        if match:
+        if match and tree is not None:
             missing(
                 sql,
                 match[1].split(".")[-1],
                 {c["name"] for t in tables for c in t["columns"]},
                 "column",
+                tree,
             )
         raise Problem(
             "The SQL could not be resolved. Check syntax, table aliases and column names."
@@ -235,7 +244,7 @@ def validate(sql, dialect, tables):
 
 def analyze(tree, dialect, tables):
     steps = []
-    advice = []
+    advice = join_warnings(tree, tables)
     indexes = []
     simple = tree.copy()
     schema = {t["name"]: t for t in tables}
@@ -291,6 +300,23 @@ def analyze(tree, dialect, tables):
             steps.append(
                 "Make one group per " + ", ".join(map(show, group.expressions)) + "."
             )
+        for win in select.find_all(exp.Window):
+            if win.find_ancestor(exp.Select) is select:
+                steps.append(
+                    f"Compute {show(win)} across related rows, retaining each row."
+                )
+        for agg in select.find_all(exp.Count, exp.Sum, exp.Avg, exp.Min, exp.Max):
+            if agg.find_ancestor(exp.Select) is select:
+                meaning = {
+                    "count": "Count rows"
+                    if agg.this.is_star
+                    else "Count non-null values",
+                    "sum": "Add non-null values",
+                    "avg": "Average non-null values",
+                    "min": "Find the smallest value",
+                    "max": "Find the largest value",
+                }[agg.key]
+                steps.append(f"{meaning} using {show(agg)}.")
         projections = ", ".join(show(x) for x in select.expressions)
         steps.append("Return " + projections + ".")
         if having := select.args.get("having"):

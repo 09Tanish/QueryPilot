@@ -74,7 +74,7 @@ type Props = {
     scope?: string[],
     preview_id?: string,
   ) => Promise<Draft>;
-  insert: (sql: string) => void;
+  insert: (sql: string, question: string) => void;
   compare: (sql: string) => void;
   sample: boolean;
 };
@@ -92,6 +92,7 @@ export function Assistant({
   const [prompt, setPrompt] = useState("");
   const [title, setTitle] = useState("");
   const [remote, useRemote] = useState(false);
+  const [question, setQuestion] = useState("");
   const [draft, setDraft] = useState<Draft>();
   const [info, setInfo] = useState<Analysis>();
   const [error, setError] = useState("");
@@ -111,14 +112,18 @@ export function Assistant({
       return;
     }
     if (loading) return;
+    setQuestion(prompt);
     clear();
     setLoading(true);
     setTitle(key);
     try {
-      if (key === "Generate")
-        setDraft(await generate(prompt, remote, scope, previewId));
-      else setInfo(await analyze());
+      if (key === "Generate") {
+        const answer = await generate(prompt, remote, scope, previewId);
+        setDraft(answer);
+        if ("clarification" in answer) setPrompt(prompt);
+      } else setInfo(await analyze());
     } catch (e) {
+      if (key === "Generate") setPrompt(prompt);
       setError(detail(e).message);
     } finally {
       setLoading(false);
@@ -179,16 +184,40 @@ export function Assistant({
           <div className="answer">
             <h3>
               {title === "Generate"
-                ? "SQL draft"
+                ? draft && "clarification" in draft
+                  ? "Clarify your question"
+                  : "SQL draft"
                 : quick.find((a) => a.key === title)?.name}
             </h3>
             {loading && <p>Checking your schema…</p>}
             {error && <p className="red">{error}</p>}
-            {draft && (
+            {draft && "clarification" in draft && (
+              <>
+                <p>{draft.clarification}</p>
+                {draft.choices.map((choice) => (
+                  <button
+                    key={choice}
+                    className="secondary choice"
+                    onClick={() => {
+                      clear();
+                      setPrompt(choice);
+                      input.current?.focus();
+                    }}
+                  >
+                    {choice}
+                  </button>
+                ))}
+                <p>Edit your question below and submit again.</p>
+              </>
+            )}
+            {draft && "sql" in draft && (
               <>
                 <p>{draft.explanation}</p>
                 <pre>{draft.sql}</pre>
-                <button className="primary" onClick={() => insert(draft.sql)}>
+                <button
+                  className="primary"
+                  onClick={() => insert(draft.sql, question)}
+                >
                   Open in new tab
                 </button>
               </>

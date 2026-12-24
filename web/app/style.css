@@ -926,3 +926,9 @@ tr:hover {
   max-height: 32vh;
   overflow: auto;
 }
+.choice {
+  white-space: normal;
+  text-align: left;
+  width: 100%;
+  margin: 8px 0;
+}

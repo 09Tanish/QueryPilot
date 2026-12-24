@@ -25,6 +25,8 @@ test("review, run, save and compare", async ({ page }) => {
   await page.keyboard.press("Escape");
   await page.getByLabel("Ask Pilot AI").fill("monthly revenue");
   await page.getByTitle("Generate SQL").click();
+  await click("Monthly completed orders by creation date");
+  await page.getByTitle("Generate SQL").click();
   await click("Open in new tab");
   await expect(page.locator(".cm-content")).toContainText("strftime");
   await expect(page.locator("tbody tr")).toHaveCount(0);
@@ -93,4 +95,54 @@ test("connection capabilities, relationship search and private model preview", a
   await click("Preview input");
   await expect(payload).toContainText("customers");
   await expect(dialog).toContainText("Preview only");
+});
+
+test("verify, search and reopen an owner-reviewed question", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await page.locator(".tools").getByText("Save").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("checkbox").check();
+  await dialog
+    .getByLabel("Business question")
+    .fill("Which shoppers spend most?");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByText("Saved queries", { exact: true }).click();
+  await page.locator(".report input").fill("shoppers");
+  await expect(page.getByText("Owner verified · Current schema")).toBeVisible();
+  await page.getByText("Open in editor").click();
+  await expect(page.locator("tbody tr")).toHaveCount(0);
+});
+
+test("explain, catch duplicated revenue and edit a typo without executing SQL", async ({
+  page,
+}) => {
+  const actions: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().endsWith("/query")) actions.push(req.postDataJSON().action);
+  });
+  await page.goto("/");
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await page.getByText("Explain this query", { exact: true }).click();
+  await expect(page.locator(".answer")).toContainText("Add non-null values");
+  async function edit(sql: string) {
+    await page.getByTitle("New query").click();
+    await page.locator(".cm-content").click();
+    await page.keyboard.insertText(sql);
+    await page.getByText("Find and fix errors", { exact: true }).click();
+  }
+  await edit(
+    "SELECT SUM(o.total) FROM orders o JOIN order_items i ON o.id=i.order_id",
+  );
+  await expect(page.locator(".answer")).toContainText(
+    "Possible double-counting",
+  );
+  await edit("SELECT nme FROM customers");
+  await page.getByText("Review correction", { exact: true }).click();
+  await expect(page.locator(".cm-content")).toContainText(
+    "SELECT name FROM customers",
+  );
+  expect(actions).toEqual(["analyze", "analyze", "analyze"]);
 });

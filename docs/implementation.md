@@ -1,8 +1,12 @@
 # QueryPilot implementation priorities · 24 December 2026
 
+## Phase 3 delivery
+
+The [Phase 3 guide and evaluation results](ai-sql-intelligence.md) cover clarification, editable SQL, join diagnostics and encrypted owner-verified questions. The local evaluation spans 60 patterns on three engines with two datasets each. Live model evaluation remains open. Phase 4 will extend plan-backed optimization and index advice.
+
 ## Phase 2 delivery
 
-The [database intelligence guide](database-intelligence.md) documents connection tests, owner revocation, driver capabilities, searchable relationships, schema drift detection and a table-scoped model preview. The next phase covers semantic ambiguity, verified questions and a fixed evaluation set. Production migrations, least-privilege verification and cloud deployment remain open.
+The [database intelligence guide](database-intelligence.md) documents connection tests, owner revocation, driver capabilities, searchable relationships, schema drift detection and a table-scoped model preview. Production migrations, least-privilege verification and cloud deployment remain open.
 
 ## What existing tools teach us
 

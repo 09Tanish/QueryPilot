@@ -160,3 +160,13 @@ class Catalog(Base):
     target: Mapped[str] = mapped_column(ForeignKey("targets.id"), primary_key=True)
     signatures: Mapped[dict] = mapped_column(JSON)
     checked: Mapped[int]
+
+
+class Verification(Base):
+    __tablename__ = "verified_questions"
+    revision_id: Mapped[int] = mapped_column(
+        ForeignKey("revisions.id"), primary_key=True
+    )
+    owner: Mapped[str] = mapped_column(ForeignKey("users.id"))
+    question: Mapped[str] = mapped_column(Text)
+    schema_version: Mapped[str]

@@ -157,9 +157,9 @@ def test_typo_and_limits(client):
 @pytest.mark.parametrize(
     "prompt",
     [
-        "monthly revenue",
+        "monthly completed orders by creation date",
         "orders by status",
-        "top 5 customers by revenue",
+        "top 5 customers by completed order revenue",
         "count products",
         "show 3 reviews",
     ],
@@ -460,3 +460,164 @@ def test_catalog_keys_and_indexes(dialect, tmp_path):
             conn.exec_driver_sql(f"DROP TABLE {child}")
             conn.exec_driver_sql(f"DROP TABLE {parent}")
         engine.dispose()
+
+
+def test_verified_question_lifecycle(client, app):
+    import sqlite3
+
+    from sqlalchemy import select
+
+    from querypilot.store import Verification
+
+    c, base = client
+    version = c.get(base + "/schema").json()["version"]
+    payload = {
+        "verify": True,
+        "question": "Who spends the most?",
+        "name": "Ranking",
+        "sql": STARTER,
+        "schema_version": version,
+    }
+    for override in (
+        {"question": " "},
+        {"sql": "DELETE FROM orders"},
+        {"schema_version": "outdated"},
+    ):
+        assert c.post(base + "/save", json={**payload, **override}).status_code == 422
+    assert c.post(base + "/save", json=payload).is_success
+    assert c.post(base + "/save", json={**payload, "verify": False}).is_success
+    with app.state.store.session() as db:
+        entry = db.scalar(select(Verification))
+        assert entry.owner == c.get("/api/me").json()["id"]
+        assert payload["question"] not in entry.question
+    versions = c.get(base + "/activity").json()["saved"]
+    assert versions[0]["verification"] is None
+    assert versions[1]["verification"] == "verified"
+    assert versions[1]["question"] == payload["question"]
+    with sqlite3.connect(app.state.store.demo) as conn:
+        conn.execute("CREATE INDEX changed ON orders(total)")
+    assert c.get(base + "/activity").json()["saved"][1]["verification"] == "stale"
+    assert c.post(base + "/save", json=payload).status_code == 422
+    sign(c)
+    assert c.get(base + "/activity").status_code == 404
+
+
+def test_generation_analysis_and_clarification_never_dispatch(client, monkeypatch):
+    import querypilot.main as main
+
+    c, base = client
+
+    def fail(*args, **kwargs):
+        pytest.fail("unexpected execution or model request")
+
+    monkeypatch.setattr(main, "execute", fail)
+    monkeypatch.setattr(httpx, "post", fail)
+
+    def ask(prompt):
+        return c.post(
+            base + "/query", json={"action": "generate", "prompt": prompt}
+        ).json()
+
+    options = ask("monthly revenue")
+    assert "sql" not in options
+    assert "paid_at" in ask(options["choices"][1])["sql"]
+    assert "created_at" in ask(options["choices"][0])["sql"]
+    assert "ORDER BY orders" in ask(ask("top 5 customers")["choices"][1])["sql"]
+    assert "sql" not in ask("monthly revenue except refunds")
+    for sql in (STARTER, "SELECT missing FROM orders", "SELECT * FROM orders WHERE"):
+        assert c.post(
+            base + "/query", json={"action": "analyze", "sql": sql}
+        ).status_code in (200, 422)
+
+
+@pytest.mark.parametrize(
+    ("sql", "warning"),
+    [
+        (
+            "SELECT SUM(o.total) FROM orders o JOIN order_items i ON o.id=i.order_id",
+            "double-counting",
+        ),
+        (
+            "SELECT SUM(o.total) FROM order_items i JOIN orders o ON i.order_id=o.id",
+            "double-counting",
+        ),
+        (
+            "SELECT o.total FROM orders o JOIN customers c ON o.id=c.id",
+            "o.customer_id = c.id",
+        ),
+        ("SELECT o.id FROM orders o JOIN customers c ON c.id=c.id", "Cartesian"),
+        (
+            "SELECT SUM(o.total) FROM orders o JOIN customers c ON o.customer_id=c.id",
+            None,
+        ),
+        (
+            "SELECT COUNT(DISTINCT o.id) FROM orders o JOIN order_items i ON i.order_id=o.id",
+            None,
+        ),
+    ],
+)
+def test_join_diagnostics(client, sql, warning):
+    c, base = client
+    response = c.post(base + "/query", json={"action": "analyze", "sql": sql})
+    assert response.is_success, response.text
+    advice = " ".join(response.json()["advice"])
+    if warning:
+        assert warning in advice
+    else:
+        assert "double-counting" not in advice and "differs from" not in advice
+
+
+def test_remote_draft_failures(app, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-fixture")
+    with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
+        base = sign(c, "register")
+        body = {
+            "action": "generate",
+            "prompt": "show order totals",
+            "scope": ["orders", "order_items"],
+            "remote": True,
+        }
+        body["preview_id"] = c.post(base + "/preview", json=body).json()["preview_id"]
+
+        def mock(url, **kw):
+            return httpx.Response(
+                200,
+                request=httpx.Request("POST", url),
+                json={
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": raw}],
+                        }
+                    ],
+                },
+            )
+
+        monkeypatch.setattr(httpx, "post", mock)
+        for invalid in [
+            "bad json",
+            json.dumps({"sql": "SELECT * FROM missing", "explanation": "Bad table"}),
+            json.dumps(
+                {
+                    "sql": "SELECT SUM(o.total) FROM orders o JOIN order_items i ON o.id=i.order_id",
+                    "explanation": "Incorrect total",
+                }
+            ),
+        ]:
+            raw = invalid
+            assert c.post(base + "/query", json=body).status_code == 422
+        raw = json.dumps({"sql": "", "explanation": "Which date?"})
+        assert (
+            c.post(base + "/query", json=body).json()["clarification"] == "Which date?"
+        )
+
+
+def test_correction_targets_identifier_not_literal(client):
+    c, base = client
+    sql = "SELECT 'nme',\n  nme FROM customers"
+    detail = c.post(base + "/query", json={"sql": sql, "action": "analyze"}).json()[
+        "detail"
+    ]
+    assert (detail["line"], detail["column"]) == (2, 3)
+    assert detail["suggestion"] == "SELECT 'nme',\n  name FROM customers"

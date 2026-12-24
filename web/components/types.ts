@@ -59,6 +59,8 @@ export type Log = {
   status: string;
 };
 export type Version = {
+  question?: string;
+  verification?: "verified" | "stale" | "unchecked";
   id: number;
   sql: string;
   name: string;
@@ -73,7 +75,9 @@ export type Analysis = {
   formatted: string;
   candidate: string | null;
 };
-export type Draft = { sql: string; explanation: string };
+export type Draft =
+  | { sql: string; explanation: string }
+  | { clarification: string; choices: string[] };
 export type Detail = {
   message: string;
   line?: number;
