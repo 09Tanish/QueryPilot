@@ -1,3 +1,4 @@
+import { ContextPreview } from "./catalog";
 import { useState, useRef } from "react";
 import {
   Sparkles,
@@ -66,7 +67,13 @@ type Props = {
   tables: Table[];
   model: boolean;
   analyze: () => Promise<Analysis>;
-  generate: (prompt: string, remote: boolean) => Promise<Draft>;
+  path: string;
+  generate: (
+    prompt: string,
+    remote: boolean,
+    scope?: string[],
+    preview_id?: string,
+  ) => Promise<Draft>;
   insert: (sql: string) => void;
   compare: (sql: string) => void;
   sample: boolean;
@@ -76,6 +83,7 @@ export function Assistant({
   tables,
   model,
   analyze,
+  path,
   generate,
   insert,
   compare,
@@ -96,13 +104,19 @@ export function Assistant({
     setError("");
     setPrompt("");
   }
-  async function ask(key: string) {
+  const [preview, showPreview] = useState(false);
+  async function ask(key: string, scope?: string[], previewId?: string) {
+    if (key === "Generate" && remote && !previewId) {
+      showPreview(true);
+      return;
+    }
     if (loading) return;
     clear();
     setLoading(true);
     setTitle(key);
     try {
-      if (key === "Generate") setDraft(await generate(prompt, remote));
+      if (key === "Generate")
+        setDraft(await generate(prompt, remote, scope, previewId));
       else setInfo(await analyze());
     } catch (e) {
       setError(detail(e).message);
@@ -112,6 +126,22 @@ export function Assistant({
   }
   return (
     <aside className="assistant">
+      {preview && (
+        <ContextPreview
+          path={path}
+          tables={tables}
+          prompt={prompt}
+          close={() => showPreview(false)}
+          send={
+            remote && prompt.trim()
+              ? (scope, id) => {
+                  showPreview(false);
+                  ask("Generate", scope, id);
+                }
+              : undefined
+          }
+        />
+      )}
       <header className="row gap-2">
         <Sparkles className="purple" />
         Pilot AI
@@ -268,10 +298,15 @@ export function Assistant({
             }}
           />
           <div className="row">
-            <span className="context">
+            <button
+              type="button"
+              title="Review model input"
+              className="context"
+              onClick={() => showPreview(true)}
+            >
               <Database />
               {tables.length} tables
-            </span>
+            </button>
             <button
               disabled={loading || !prompt.trim()}
               className="send ml-auto"
@@ -288,7 +323,7 @@ export function Assistant({
               checked={remote}
               onChange={(e) => useRemote(e.target.checked)}
             />
-            Send prompt and schema to OpenAI
+            Review input before using OpenAI
           </label>
         ) : (
           <div className="local">

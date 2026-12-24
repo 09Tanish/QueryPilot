@@ -58,3 +58,39 @@ test("dashboard identifies recurring statements without displaying their SQL", a
     /^[a-f0-9]{20}$/,
   );
 });
+
+test("connection capabilities, relationship search and private model preview", async ({
+  page,
+}) => {
+  const click = (name: string) =>
+    page.getByRole("button", { name, exact: true }).click();
+  await page.goto("/");
+  await expect(page.locator("tbody tr")).toHaveCount(10);
+  await click("Commerce DB");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("EXPLAIN QUERY PLAN");
+  await click("Test connection");
+  await expect(dialog).toContainText("7 tables visible");
+  await page.keyboard.press("Escape");
+  await page.getByTitle("View relationships").click();
+  await page.getByLabel("Filter relationships").fill("customer_id");
+  await expect(dialog.getByRole("button", { name: "products" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "orders", exact: true }).click();
+  await expect(dialog).toContainText("orders.customer_id");
+  await page.keyboard.press("Escape");
+  await page.getByTitle("Refresh schema").click();
+  await expect(page.getByRole("status")).toContainText("No changes");
+  await page.getByLabel("Ask Pilot AI").fill("List IDs");
+  await page.getByTitle("Review model input").click();
+  await expect(dialog.getByText("Preview input")).toBeDisabled();
+  await dialog.getByLabel("orders", { exact: true }).check();
+  await click("Preview input");
+  const payload = page.getByTestId("payload");
+  await expect(payload).toContainText("List IDs");
+  await expect(payload).not.toContainText("customers");
+  await dialog.getByLabel("customers", { exact: true }).check();
+  await expect(payload).toHaveCount(0);
+  await click("Preview input");
+  await expect(payload).toContainText("customers");
+  await expect(dialog).toContainText("Preview only");
+});

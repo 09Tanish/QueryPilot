@@ -181,7 +181,7 @@ def test_model_contract_and_no_automatic_execution(app, monkeypatch):
     reply = {"sql": "SELECT id FROM orders", "explanation": "Show order IDs"}
 
     def respond(url, **kw):
-        assert "customers" in kw["json"]["input"] and "Rossi" not in kw["json"]["input"]
+        assert json.loads(kw["json"]["input"]) == preview["payload"]
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
@@ -199,12 +199,25 @@ def test_model_contract_and_no_automatic_execution(app, monkeypatch):
     monkeypatch.setattr(httpx, "post", respond)
     with TestClient(app, headers={"X-QueryPilot": "1"}) as c:
         base = sign(c, "register")
-        body = {"action": "generate", "prompt": "order IDs", "remote": True}
+        body = {
+            "action": "generate",
+            "prompt": "order IDs",
+            "remote": True,
+            "scope": ["orders"],
+        }
+        assert c.post(base + "/query", json=body).status_code == 422
+        preview = c.post(base + "/preview", json=body).json()
+        assert "customers" not in str(preview) and "Rossi" not in str(preview)
+        body["preview_id"] = preview["preview_id"]
+        assert (
+            c.post(base + "/query", json={**body, "prompt": "different"}).status_code
+            == 422
+        )
         assert c.post(base + "/query", json=body).json() == reply
         reply["sql"] = "DELETE FROM orders"
         assert c.post(base + "/query", json=body).status_code == 422
         assert all(
-            e["action"] == "generate"
+            e["action"] in ("generate", "preview")
             for e in c.get(base + "/activity").json()["events"]
         )
 
@@ -228,6 +241,23 @@ def test_encrypted_connections(app):
         prefix = base.rsplit("/", 1)[0]
         tid = c.post(prefix + "/attach/" + item.id, json={}).json()["id"]
         assert c.get(prefix + "/" + tid + "/schema").json()["starter"] is None
+        path = prefix + "/" + tid
+        ticket = reviewed(c, path, STARTER)
+        assert c.post(path + "/test", json={}).json()["tables"] == 7
+        wid = c.post("/api/workspaces", json={"name": "Second"}).json()["id"]
+        second = "/api/w/" + wid
+        linked = (
+            second + "/" + c.post(second + "/attach/" + item.id, json={}).json()["id"]
+        )
+        with TestClient(app, headers={"X-QueryPilot": "1"}) as stranger:
+            sign(stranger)
+            assert stranger.post(path + "/revoke", json={}).status_code == 404
+        assert c.post(path + "/revoke", json={}).is_success
+        assert c.post(path + "/query", json=ticket).status_code == 404
+        assert c.post(linked + "/test", json={}).status_code == 404
+        assert c.get(path + "/schema").status_code == 404
+        assert not c.get("/api/me").json()["sources"]
+        assert c.post(prefix + "/attach/" + item.id, json={}).status_code == 404
         other = sign(c).rsplit("/", 1)[0]
         assert c.post(other + "/attach/" + item.id, json={}).status_code == 404
 
@@ -337,3 +367,96 @@ def test_saved_sql_encryption_and_statement_groups(app, client):
     marks = [e["fingerprint"] for e in data["events"] if e["action"] == "run"]
     assert marks[0] and marks[0] == marks[1]
     assert "private_marker" not in str(data["events"])
+
+
+def test_schema_drift_and_review_invalidation(app, client):
+    import sqlite3
+
+    c, base = client
+    first = c.get(base + "/schema").json()
+    assert not any(first["changes"].values())
+    ticket = reviewed(c, base, "SELECT id FROM orders")
+    with sqlite3.connect(app.state.store.demo) as db:
+        db.executescript(
+            "CREATE TABLE catalog_test (id INTEGER PRIMARY KEY); CREATE INDEX idx_status ON orders(status);"
+        )
+    changed = c.get(base + "/schema").json()
+    assert changed["version"] != first["version"]
+    assert changed["changes"] == {
+        "added": ["catalog_test"],
+        "removed": [],
+        "changed": ["orders"],
+    }
+    assert c.post(base + "/query", json=ticket).status_code == 422
+    with sqlite3.connect(app.state.store.demo) as db:
+        db.execute("DROP TABLE catalog_test")
+    assert c.get(base + "/schema").json()["changes"]["removed"] == ["catalog_test"]
+    assert not any(c.get(base + "/schema").json()["changes"].values())
+
+
+def test_metadata_scope(client):
+    c, base = client
+
+    def preview(names):
+        return c.post(
+            base + "/preview",
+            json={"action": "generate", "scope": names, "prompt": "summary"},
+        )
+
+    for names in ([], ["missing"], ["orders", "missing"]):
+        assert preview(names).status_code == 422
+    tables = preview(["orders", "customers"]).json()["payload"]["tables"]
+    assert {t["name"] for t in tables} == {"orders", "customers"}
+    assert (
+        next(t for t in tables if t["name"] == "orders")["foreign"][0]["table"]
+        == "customers"
+    )
+    assert all("indexes" not in t for t in tables)
+    assert c.post(base + "/revoke", json={}).status_code == 422
+    assert c.post(base + "/test", json={}).json()["capabilities"]["profile"] is False
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite"])
+def test_catalog_keys_and_indexes(dialect, tmp_path):
+    from sqlalchemy import create_engine
+
+    from querypilot.catalog import capabilities
+
+    url = (
+        "sqlite:///" + str(tmp_path / "catalog.db")
+        if dialect == "sqlite"
+        else os.getenv("QP_CATALOG_" + dialect.upper())
+    )
+    if not url:
+        pytest.skip(
+            "Provide disposable QP_CATALOG_* database for metadata DDL fixtures"
+        )
+    engine = create_engine(url)
+    import uuid
+
+    prefix = "qp_" + uuid.uuid4().hex[:8]
+    parent = prefix + "_parent"
+    child = prefix + "_child"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f"CREATE TABLE {parent} (id INTEGER PRIMARY KEY)")
+        conn.exec_driver_sql(
+            f"CREATE TABLE {child} (id INTEGER PRIMARY KEY, parent_id INTEGER, code INTEGER UNIQUE, FOREIGN KEY(parent_id) REFERENCES {parent}(id))"
+        )
+        conn.exec_driver_sql(f"CREATE INDEX {prefix}_idx ON {child}(parent_id)")
+    try:
+        with connect(url) as conn:
+            table = next(t for t in schema(conn) if t["name"] == child)
+            assert table["columns"][0]["pk"]
+            assert any(
+                i["unique"] and i["columns"] == ["code"] for i in table["indexes"]
+            )
+            assert table["foreign"] == [
+                {"columns": ["parent_id"], "table": parent, "references": ["id"]}
+            ]
+            assert any(i["columns"] == ["parent_id"] for i in table["indexes"])
+            assert capabilities(dialect)["profile"] == (dialect == "postgres")
+    finally:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP TABLE {child}")
+            conn.exec_driver_sql(f"DROP TABLE {parent}")
+        engine.dispose()

@@ -906,3 +906,23 @@ tr:hover {
     height: 34vh;
   }
 }
+.scope {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+  max-height: 200px;
+  overflow: auto;
+}
+.scope label {
+  padding: 8px;
+  border-radius: 7px;
+  background: var(--pane);
+  overflow-wrap: anywhere;
+}
+.scope input {
+  accent-color: var(--purple);
+}
+.modal pre[data-testid] {
+  max-height: 32vh;
+  overflow: auto;
+}

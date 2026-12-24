@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from . import access, reviews
+from . import access, catalog, reviews
 from .generation import generate
 from .intelligence import Problem, analyze, validate
 from .sample import STARTER
@@ -51,6 +51,8 @@ class Query(BaseModel):
     approved: StrictBool = False
     review_id: str = Field(default="", max_length=64)
     remote: StrictBool = False
+    scope: list[str] = Field(default_factory=list, max_length=100)
+    preview_id: str = Field(default="", max_length=64)
 
 
 def create_app():
@@ -132,7 +134,7 @@ def create_app():
 
     def source(db, user, sid):
         item = db.get(Source, sid)
-        if not item or item.owner != user.id:
+        if not item or item.owner != user.id or not item.secret:
             raise HTTPException(404, "Source unavailable.")
         return item
 
@@ -198,7 +200,9 @@ def create_app():
     def me(db=Depends(session), user=Depends(logged)):
         sources = {
             s.id: dict(id=s.id, name=s.name, dialect=s.dialect)
-            for s in db.scalars(select(Source).where(Source.owner == user.id))
+            for s in db.scalars(
+                select(Source).where(Source.owner == user.id, Source.secret != "")
+            )
         }
         spaces = []
         for w in db.scalars(
@@ -214,7 +218,14 @@ def create_app():
                     else dict(name="Commerce DB", dialect="sqlite")
                 )
                 if entry:
-                    targets.append({**entry, "source": t.source, "id": t.id})
+                    targets.append(
+                        {
+                            **entry,
+                            "source": t.source,
+                            "id": t.id,
+                            "capabilities": catalog.capabilities(entry["dialect"]),
+                        }
+                    )
             spaces.append(
                 dict(
                     id=w.id,
@@ -257,9 +268,58 @@ def create_app():
         except Problem:
             audit(db, user, item, "schema", "error")
             raise
+        snapshot = catalog.refresh(db, item, result)
         audit(db, user, item, "schema")
         starter = None if item.source else dict(sql=STARTER, result=fixture)
-        return dict(tables=result, starter=starter)
+        return dict(tables=result, starter=starter, **snapshot)
+
+    @app.post(path + "/test")
+    def test_connection(
+        item=Depends(endpoint), db=Depends(session), user=Depends(logged)
+    ):
+        limits.check("read:" + user.id, 90)
+        try:
+            url, dialect = resolve(db, user, item)
+            with connect(url, store.production) as conn:
+                tables = schema(conn)
+                conn.exec_driver_sql("SELECT 1").scalar_one()
+        except Problem:
+            audit(db, user, item, "test", "error")
+            raise
+        audit(db, user, item, "test")
+        return {"tables": len(tables), "capabilities": catalog.capabilities(dialect)}
+
+    @app.post(path + "/revoke")
+    def revoke(item=Depends(endpoint), db=Depends(session), user=Depends(logged)):
+        if not item.source:
+            raise Problem("The built-in sample cannot be revoked.")
+        entry = source(db, user, item.source)
+        entry.secret = ""
+        for linked in db.scalars(select(Target).where(Target.source == entry.id)):
+            db.add(
+                Event(user_id=user.id, target=linked.id, action="revoke", status="ok")
+            )
+        db.commit()
+        return {"revoked": True}
+
+    def preview(item, tables, data, dialect):
+        chosen = catalog.scoped(tables, data.scope)
+        payload = {"dialect": dialect, "tables": chosen, "question": data.prompt}
+        return {
+            "payload": payload,
+            "preview_id": catalog.version([item.id, catalog.version(tables), payload]),
+        }
+
+    @app.post(path + "/preview")
+    def preview_context(
+        data: Query, item=Depends(endpoint), db=Depends(session), user=Depends(logged)
+    ):
+        limits.check("read:" + user.id, 90)
+        url, dialect = resolve(db, user, item)
+        with connect(url, store.production) as conn:
+            result = preview(item, schema(conn), data, dialect)
+        audit(db, user, item, "preview")
+        return result
 
     @app.post(path + "/review")
     def review(
@@ -339,6 +399,13 @@ def create_app():
                         reviews.consume(db, data.review_id, key)
                         result = execute(conn, tree, dialect, tables, action)
             if action == "generate":
+                if data.remote:
+                    context = preview(item, tables, data, dialect)
+                    if data.preview_id != context["preview_id"]:
+                        raise Problem(
+                            "The prompt, selection or schema changed. Preview again before sending."
+                        )
+                    tables = context["payload"]["tables"]
                 result = generate(
                     data.prompt, dialect, tables, item.source is None, data.remote
                 )

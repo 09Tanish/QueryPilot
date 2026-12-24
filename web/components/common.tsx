@@ -196,6 +196,15 @@ export function Relations({
   const [current, select] = useState(
     tables.find((t) => t.name === "orders") || tables[0],
   );
+  const [filter, search] = useState("");
+  const matches = tables.filter((t) =>
+    [
+      t.name,
+      ...t.columns.map((c) => c.name),
+      ...t.foreign.map((f) => f.table),
+      ...t.indexes.map((i) => i.name),
+    ].some((v) => v?.toLowerCase().includes(filter.trim().toLowerCase())),
+  );
   if (!current) return <p>No visible tables.</p>;
   const edges = tables
     .flatMap((t) =>
@@ -210,7 +219,15 @@ export function Relations({
   return (
     <>
       <div className="row gap-3 wrap">
-        {tables.map((t) => (
+        <input
+          aria-label="Filter relationships"
+          className="input w-full"
+          placeholder="Find a table, column, related table or index…"
+          value={filter}
+          onChange={(e) => search(e.target.value)}
+        />
+        {!matches.length && <p>No matching tables.</p>}
+        {matches.map((t) => (
           <button
             key={t.name}
             className={current === t ? "primary" : "secondary"}
@@ -220,13 +237,13 @@ export function Relations({
           </button>
         ))}
       </div>
-      <h3>Relationships</h3>
+      <h3>{current.name} · Relationships</h3>
       {edges.map((e, i) => (
         <div className="relation" key={i}>
           <code>
             {e.a}.{e.from}
           </code>
-          <span>many → one</span>
+          <span>references</span>
           <code>
             {e.b}.{e.to}
           </code>

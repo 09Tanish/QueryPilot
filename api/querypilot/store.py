@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
-from sqlalchemy import ForeignKey, Text, UniqueConstraint, create_engine
+from sqlalchemy import JSON, ForeignKey, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -153,3 +153,10 @@ class Review(Base):
     id: Mapped[str] = mapped_column(primary_key=True, default=uid)
     binding: Mapped[str]
     expires: Mapped[int] = mapped_column(index=True)
+
+
+class Catalog(Base):
+    __tablename__ = "catalog_signatures"
+    target: Mapped[str] = mapped_column(ForeignKey("targets.id"), primary_key=True)
+    signatures: Mapped[dict] = mapped_column(JSON)
+    checked: Mapped[int]

@@ -133,6 +133,18 @@ def schema(conn):
             )
             for i in inspector.get_indexes(name, schema=ns)
         ]
+        # Some dialects expose UNIQUE constraints separately from physical indexes.
+        for key in inspector.get_unique_constraints(name, schema=ns):
+            cols = key["column_names"]
+            if cols and not any(i["unique"] and i["columns"] == cols for i in indexes):
+                indexes.append(
+                    dict(
+                        name=key["name"] or "UNIQUE (" + ", ".join(cols) + ")",
+                        columns=cols,
+                        unique=True,
+                    )
+                )
+        indexes.sort(key=lambda i: i["name"] or "")
         fks = [
             dict(
                 columns=k["constrained_columns"],
@@ -141,7 +153,9 @@ def schema(conn):
             )
             for k in inspector.get_foreign_keys(name, schema=ns)
             if k["referred_table"] in names
+            and k.get("referred_schema") in (None, ns or inspector.default_schema_name)
         ]
+        fks.sort(key=lambda k: (k["table"], str(k["columns"]), str(k["references"])))
         tables.append(dict(name=name, columns=columns, indexes=indexes, foreign=fks))
     return tables
 

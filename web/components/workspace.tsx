@@ -1,3 +1,4 @@
+import { Connection } from "./catalog";
 import { useEffect, useState } from "react";
 import {
   PanelLeft,
@@ -151,7 +152,15 @@ function Desk({
     wait(true);
     try {
       const s = await api<Schema>(path + "/schema");
+      if (data.version && data.version !== s.version) {
+        setTabs((prev) => prev.map((t) => ({ name: t.name, sql: t.sql })));
+        select("Results");
+        stage(undefined);
+      }
       setData(s);
+      if (s.changes && Object.values(s.changes).some((a) => a.length))
+        show("Schema changes");
+      else if (!first) notify("Schema refreshed · No changes");
       if (first && s.starter)
         setTabs([{ ...s.starter, snapshot: true, name: "Top customers" }]);
     } catch (e) {
@@ -440,7 +449,7 @@ function Desk({
                   if (p === "Execution plan" && !tab.plan) request("plan");
                 }}
                 profile={
-                  target.dialect === "postgres"
+                  target.capabilities.profile
                     ? () => request("profile")
                     : undefined
                 }
@@ -457,11 +466,14 @@ function Desk({
                 tables={data.tables}
                 model={config.model && !!user.email}
                 analyze={analyze}
-                generate={(prompt, remote) =>
+                path={path}
+                generate={(prompt, remote, scope, preview_id) =>
                   api<Draft>(path + "/query", {
                     action: "generate",
                     prompt,
                     remote,
+                    scope,
+                    preview_id,
                   })
                 }
                 insert={(sql) => open(sql, "SQL draft")}
@@ -499,6 +511,29 @@ function Desk({
             }}
             wide={modal === "Schema relationships"}
           >
+            {modal === "Schema changes" && (
+              <>
+                <p>
+                  The catalog changed since its last refresh. Review any
+                  affected queries before running them.
+                </p>
+                {Object.entries(data.changes || {}).map(
+                  ([key, items]) =>
+                    items.length > 0 && (
+                      <div className="record" key={key}>
+                        <b>{key}</b>
+                        {items.join(", ")}
+                      </div>
+                    ),
+                )}
+                <button
+                  className="secondary"
+                  onClick={() => show("Schema relationships")}
+                >
+                  Inspect relationships
+                </button>
+              </>
+            )}
             {modal === "Schema relationships" && (
               <Relations tables={data.tables} preview={preview} />
             )}
@@ -563,16 +598,19 @@ function Desk({
             {modal === "Databases" && (
               <>
                 {space.targets.map((t) => (
-                  <button
+                  <Connection
                     key={t.id}
-                    className="record"
-                    onClick={() => {
+                    target={t}
+                    wid={wid}
+                    choose={() => {
                       switchTo(wid, t.id);
                       close();
                     }}
-                  >
-                    {t.name} · {dialect[t.dialect]}
-                  </button>
+                    revoked={async () => {
+                      setUser(await api<User>("me"));
+                      close();
+                    }}
+                  />
                 ))}
                 <p>
                   Additional databases must be provisioned by your

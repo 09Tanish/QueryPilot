@@ -3,7 +3,10 @@ export type Source = {
   name: string;
   dialect: "sqlite" | "postgres" | "mysql";
 };
-export type Target = Source & { source: string | null };
+export type Target = Source & {
+  source: string | null;
+  capabilities: { scope: string; plan: string; profile: boolean };
+};
 export type Space = { id: string; name: string; targets: Target[] };
 export type User = {
   email: string | null;
@@ -40,6 +43,9 @@ export type Result = {
   truncated: boolean;
 };
 export type Schema = {
+  version?: string;
+  checked?: number;
+  changes?: Record<"added" | "removed" | "changed", string[]>;
   tables: Table[];
   starter: { sql: string; result: Result } | null;
 };

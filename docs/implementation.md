@@ -1,5 +1,9 @@
 # QueryPilot implementation priorities · 24 December 2026
 
+## Phase 2 delivery
+
+The [database intelligence guide](database-intelligence.md) documents connection tests, owner revocation, driver capabilities, searchable relationships, schema drift detection and a table-scoped model preview. The next phase covers semantic ambiguity, verified questions and a fixed evaluation set. Production migrations, least-privilege verification and cloud deployment remain open.
+
 ## What existing tools teach us
 
 This is a review of public documentation and issue reports. It cannot measure prevalence or establish that historical bugs still occur. The opportunity is to combine exact execution review, minimal data sharing and measured optimization across three engines. Each is a hypothesis to test with users.
