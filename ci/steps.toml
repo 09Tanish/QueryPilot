@@ -1,0 +1,147 @@
+# What "python ci/local.py" runs. Level 1: ci-local. Level 2: ci-full. Level 0: only by name.
+# No workflow on GitHub exists for this project, so these are the only automatic checks.
+project = "QueryPilot"
+
+[areas]
+api = ["api/"]
+web = ["web/"]
+journeys = ["api/", "web/"]
+images = ["api/", "web/", "compose.yaml"]
+docs = ["docs/", "*.md"]
+
+[services.postgres]
+image = "postgres:16"
+options = ["--tmpfs", "/var/lib/postgresql/data"]
+port = 5432
+env = { POSTGRES_PASSWORD = "{password}", POSTGRES_DB = "fixtures" }
+ready = "psql -h 127.0.0.1 -U postgres -d fixtures -c 'select 1'"
+
+[services.mysql]
+image = "mysql:8.4"
+options = ["--tmpfs", "/var/lib/mysql"]
+port = 3306
+env = { MYSQL_ROOT_PASSWORD = "{password}", MYSQL_DATABASE = "fixtures" }
+ready = '''sh -c 'mysql -h 127.0.0.1 -uroot "-p$MYSQL_ROOT_PASSWORD" fixtures -e "select 1"' '''
+
+[[step]]
+name = "Set up the API"
+group = "setup"
+area = "api"
+level = 1
+python = "3.12"
+run = ["{python} -m venv {work}/venv/main", "python -m pip install --quiet --disable-pip-version-check -r api/dev.txt"]
+
+[[step]]
+name = "Set up the web app"
+group = "setup"
+area = "web"
+level = 1
+cwd = "web"
+run = ["npm ci --no-audit --no-fund"]
+
+# Downloads a browser, so it runs only when you ask for it: python ci/local.py setup-browser
+[[step]]
+name = "Download Chromium"
+group = "setup-browser"
+level = 0
+cwd = "web"
+run = ["npx playwright install chromium"]
+
+[[step]]
+name = "Tests of the local runner"
+group = "test-unit"
+level = 1
+python = "3.12"
+run = ["{python} -m unittest discover -s ci"]
+
+[[step]]
+name = "API lint"
+group = "lint"
+area = "api"
+level = 1
+cwd = "api"
+run = ["ruff check --no-cache ."]
+
+[[step]]
+name = "Web types"
+group = "typecheck"
+area = "web"
+level = 1
+cwd = "web"
+run = ["npm run check"]
+
+# Without a server the tests that need PostgreSQL or MySQL skip themselves. The full check has both.
+[[step]]
+name = "API tests with SQLite"
+group = "test-unit"
+area = "api"
+level = 1
+cwd = "api"
+allowed_skips = 8
+skip_reason = "They need PostgreSQL or MySQL and run in the full check"
+run = ["python -m pytest -rs -p no:cacheprovider"]
+env = { QP_STATE = "{scratch}/state" }
+
+[[step]]
+name = "Web build"
+group = "build"
+area = "web"
+level = 1
+alone = true # the browser tests build into the same folder
+cwd = "web"
+run = ["npm run build"]
+env = { NEXT_TELEMETRY_DISABLED = "1" }
+
+[[step]]
+name = "API tests with SQLite, PostgreSQL and MySQL"
+group = "test-integration"
+area = "api"
+cwd = "api"
+services = ["postgres", "mysql"]
+prepare = [
+  "docker exec {postgres.id} psql -U postgres -d fixtures -v ON_ERROR_STOP=1 -c \"CREATE TABLE items (id integer PRIMARY KEY)\" -c \"INSERT INTO items VALUES (1), (2), (3)\"",
+  "docker exec {mysql.id} mysql -uroot -p{mysql.password} fixtures -e \"CREATE TABLE items (id integer PRIMARY KEY); INSERT INTO items VALUES (1), (2), (3)\"",
+]
+run = ["python -m pytest -rs -p no:cacheprovider"]
+[step.env]
+QP_STATE = "{scratch}/state"
+QP_TEST_POSTGRES = "postgresql+psycopg://postgres:{postgres.password}@127.0.0.1:{postgres.port}/fixtures"
+QP_TEST_MYSQL = "mysql+pymysql://root:{mysql.password}@127.0.0.1:{mysql.port}/fixtures"
+QP_CATALOG_POSTGRES = "postgresql+psycopg://postgres:{postgres.password}@127.0.0.1:{postgres.port}/fixtures"
+QP_CATALOG_MYSQL = "mysql+pymysql://root:{mysql.password}@127.0.0.1:{mysql.port}/fixtures"
+
+# Asks PyPI and npm for published vulnerabilities, so it needs the network. The result can change without
+# a change of the code. pip-audit has an environment of its own and installs nothing beside the tests.
+[[step]]
+name = "Known vulnerabilities of the packages"
+group = "test-security"
+python = "3.12"
+venv = "audit"
+prepare = ["{python} -m venv {work}/venv/audit", "python -m pip install --quiet --disable-pip-version-check pip-audit==2.10.1"]
+run = ["pip-audit --progress-spinner off -r api/requirements.txt", "npm --prefix web audit --audit-level=high"]
+
+# Playwright starts the built web app on port 3000 itself, so nothing else may use that port.
+[[step]]
+name = "Browser tests"
+group = "test-e2e"
+area = "journeys"
+alone = true
+cwd = "web"
+prepare = ["npm run build"]
+run = ["npx playwright test --trace off --reporter=list --output {scratch}/results"]
+env = { QP_API = "http://127.0.0.1:{port1}", QP_STATE = "{scratch}/state", NEXT_TELEMETRY_DISABLED = "1" }
+[[step.servers]]
+run = "uvicorn querypilot.main:create_app --factory --port {port1}"
+cwd = "api"
+ready = "http://127.0.0.1:{port1}/health"
+
+[[step]]
+name = "Docker images"
+group = "build"
+area = "images"
+run = [
+  "docker build --quiet --tag querypilot-local-ci-api api",
+  "docker build --quiet --tag querypilot-local-ci-web web",
+  "docker run --rm --network none querypilot-local-ci-api python -c \"from querypilot.main import create_app; create_app()\"",
+]
+cleanup = ["docker image rm --force querypilot-local-ci-api querypilot-local-ci-web"]

@@ -55,6 +55,8 @@ Open http://127.0.0.1:3000. For development, use `npm run dev` in place of the l
 
 ## Verification
 
+`python ci/local.py ci-full` runs everything below with throwaway databases, and also the Docker images: [how it works](docs/LOCAL_TESTING.md). By hand:
+
 From api with the virtual environment active run `python -m pytest -q` and `ruff check .`. Two execution tests skip without QP_TEST_POSTGRES and QP_TEST_MYSQL. Use disposable test DSNs with an items table containing integer primary keys 1, 2 and 3 in column id. Three catalog tests verify primary keys, foreign keys, unique constraints and indexes. SQLite runs locally. Set QP_CATALOG_POSTGRES and QP_CATALOG_MYSQL only for disposable databases where the tests may create and drop their own temporary fixture tables. For web tests start the API with fresh local state, build the web app, stop any other process on port 3000, then run `npx playwright install chromium`, `npm run check` and `npm test` from web. CHROMIUM_PATH can select a local Chromium executable.
 
 The local verification used temporary PostgreSQL and MySQL servers and a synthetic SQLite store. Pending work includes least-privilege deployment tests, formal migrations, security review, multi-user membership, live model evaluation, benchmark repetitions, orchestration checks and cloud release. Keep this preview on a trusted local machine.
